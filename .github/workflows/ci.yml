@@ -1,34 +1,64 @@
-name: CI
-
+name: Chrome extension
 on:
   push:
-
+    tags: ['extension@*']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: extension-${{ github.ref }}
+  cancel-in-progress: true
 jobs:
-  ci:
-    timeout-minutes: 30
-    runs-on: ubuntu-latest
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    env:
+      npm_config_frozen_lockfile: 'false'
+      npm_config_verify_deps_before_run: 'false'
+      PLAYWRITER_OPEN_WELCOME_PAGE: '0'
     steps:
       - uses: actions/checkout@v4
         with:
-          fetch-depth: 0
-          submodules: true
+          submodules: recursive
       - uses: actions/setup-node@v4
         with:
-          node-version: 20
-          registry-url: https://registry.npmjs.org/
+          node-version: '24'
       - uses: pnpm/action-setup@v4
         with:
-          version: 10.18.1
+          version: '11.17.0'
           run_install: false
-      - name: Get pnpm store directory
-        shell: bash
-        run: echo "STORE_PATH=$(pnpm store path --silent)" >> $GITHUB_ENV
-      - uses: actions/cache@v4
+      - uses: oven-sh/setup-bun@v2
         with:
-          path: ${{ env.STORE_PATH }}
-          key: ${{ runner.os }}-pnpm-store-${{ hashFiles('**/pnpm-lock.yaml') }}
-          restore-keys: ${{ runner.os }}-pnpm-store-
-      - run: pnpm install
-      # scripts
-      # - run: pnpm build
-      # - run: pnpm test
+          bun-version: '1.3.3'
+      - name: Configure patch build identity
+        run: |
+          git config --global user.name github-actions[bot]
+          git config --global user.email 41898282+github-actions[bot]@users.noreply.github.com
+      - name: Bootstrap workspace and pinned submodules
+        run: pnpm --config.verify-deps-before-run=false bootstrap
+      - name: Build shared bundles and typecheck
+        run: pnpm --filter playwriter build
+      - name: Build unpacked extension
+        working-directory: extension
+        env:
+          PRODUCTION: 'true'
+          PLAYWRITER_EXTENSION_DIST: dist-release
+        run: pnpm build
+      - name: Package extension and checksum
+        id: package
+        shell: bash
+        run: |
+          set -eu
+          version=$(node -p "require('./extension/manifest.json').version")
+          mkdir -p artifacts
+          cp LICENSE extension/dist-release/LICENSE
+          (cd extension/dist-release && zip -qr "../../artifacts/playwriter-self-hosted-$version.zip" .)
+          (cd artifacts && sha256sum *.zip > SHA256SUMS)
+          echo "name=playwriter-self-hosted-$version" >> "$GITHUB_OUTPUT"
+          printf 'Extension: %s\nCommit: %s\n' "$version" "$GITHUB_SHA" >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.package.outputs.name }}
+          path: artifacts/
+          if-no-files-found: error
+          retention-days: 30

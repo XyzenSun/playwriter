@@ -1,0 +1,61 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="referrer" content="no-referrer" />
+    <title>共享浏览器 · Playwriter</title>
+    <style>
+      * { box-sizing: border-box }
+      body { margin: 0; background: #f3f6fa; color: #182436; font: 16px/1.65 system-ui, sans-serif }
+      main { max-width: 660px; margin: 5vh auto; padding: 28px; border-radius: 18px; background: white; box-shadow: 0 8px 32px #23385410 }
+      header, .row { display: flex; align-items: center; justify-content: space-between; gap: 10px }
+      h1 { margin: 0; font-size: 24px }
+      label { display: block; margin: 16px 0 5px; font-weight: 600 }
+      input, button { padding: 10px 14px; border: 1px solid #bbc9dc; border-radius: 8px; font: inherit }
+      input { width: 100%; min-width: 0; font-family: monospace }
+      button { flex-shrink: 0; cursor: pointer; background: #eef3fb; color: #153664 }
+      button:disabled { cursor: default; opacity: .5 }
+      button:enabled:hover { filter: brightness(.93) }
+      #start, #copy { color: white; background: #1658a6; border-color: transparent }
+      #stop { color: white; background: #b62c23; border-color: transparent }
+      #status { padding: 4px 12px; border-radius: 18px; background: #eaf0fb; font-weight: bold }
+      #status[data-state="connected"] { background: #ccf6de; color: #125433 }
+      #status[data-state="error"], #notice { color: #a4201d }
+      p { margin: 8px 0; overflow-wrap: anywhere }
+      small, #detail { color: #465974 }
+      aside { margin: 20px 0; padding: 12px 16px; border-left: 4px solid #db9619; background: #fff7e5 }
+      #target { font-family: monospace; font-weight: bold }
+      #notice { min-height: 1.65em }
+    </style>
+  </head>
+  <body>
+    <main>
+      <header><h1>共享浏览器</h1><span id="status" role="status">未共享</span></header>
+      <p id="detail" aria-live="polite">正在检查发起标签…</p>
+      <p>发起标签所在网站　<strong id="anchor" dir="ltr">—</strong></p>
+      <label for="host">自建中继域名（可带端口）</label>
+      <div class="row">
+        <input id="host" placeholder="relay.example.com:8443" spellcheck="false" autocomplete="off" disabled />
+        <button id="save" disabled>保存域名</button>
+      </div>
+      <p>连接目标　<span id="target" dir="ltr">—</span></p>
+      <label for="key">本次注册密钥</label>
+      <input id="key" type="password" spellcheck="false" autocomplete="off" placeholder="64 位小写十六进制字符" disabled />
+      <small>每次共享都需重新输入。扩展只保存域名，不保存密钥或共享地址。</small>
+      <aside>
+        <strong>确认前请核对中继和授权范围</strong>
+        <p>持有共享地址的人可以读取和操作发起标签及所有已启用 Playwriter 的标签，包括之后启用的标签，也可以打开新标签、以你的登录身份执行操作。此授权不限定为只读。</p>
+        <p>中继可读取转发内容。只使用你信任的中继，务必通过安全渠道交付地址。复制后请留意剪贴板历史。</p>
+        <p>关闭发起标签、关闭或刷新本页、取消调试或断线都会结束共享。不会自动重连。</p>
+      </aside>
+      <div class="row">
+        <button id="start" disabled>确认并开始共享</button>
+        <button id="copy" hidden>复制完整连接地址</button>
+        <button id="stop" hidden>停止共享</button>
+      </div>
+      <p id="notice" role="status"></p>
+    </main>
+    <script type="module" src="./share.ts"></script>
+  </body>
+</html>

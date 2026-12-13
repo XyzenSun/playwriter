@@ -240,8 +240,8 @@ describe('Extension Connection Tests', () => {
       toggleRemote: 'undefined',
     })
     expect(isolatedCallbacks).toEqual({
-      startRemote: 'function',
-      stopRemote: 'function',
+      startRemote: 'undefined',
+      stopRemote: 'undefined',
       toggleRemote: 'undefined',
     })
     expect(remoteState).toBeNull()
@@ -306,44 +306,35 @@ describe('Extension Connection Tests', () => {
     }
   }, 60_000)
 
-  // Start is idempotent, the icon menu Stop sharing closes the tunnel.
-  it('starts Remote control twice with one tunnel and stops it from the icon menu', async () => {
-    const browserContext = getBrowserContext()
-    const serviceWorker = await getExtensionServiceWorker(browserContext)
-    const page = await browserContext.newPage()
-    await page.goto('https://example.com/?share')
-    await page.bringToFront()
-    const tabId = await serviceWorker.evaluate(async () => {
-      const [tab] = await chrome.tabs.query({ active: true, lastFocusedWindow: true })
-      return tab.id!
-    })
-
+  it('requires explicit confirmation and reuses the trusted sharing page', async () => {
+    const context = getBrowserContext()
+    const worker = await getExtensionServiceWorker(context)
+    const anchor = await context.newPage()
+    await anchor.goto('https://example.com/?share')
+    await anchor.bringToFront()
+    const open = () => worker.evaluate(() => globalThis.runMenuItemForActiveTab('playwriter-open-share'))
+    const [ui] = await Promise.all([context.waitForEvent('page'), open()])
     try {
-      await serviceWorker.evaluate(() => globalThis.startRemoteControlForActiveTab())
-      const firstShare = await serviceWorker.evaluate(() => globalThis.getRemoteControlState())
-      await serviceWorker.evaluate(() => globalThis.startRemoteControlForActiveTab())
-      const secondShare = await serviceWorker.evaluate(() => globalThis.getRemoteControlState())
-      expect({
-        anchorIsTab: firstShare?.anchorTabId === tabId,
-        sameUrl: firstShare?.url === secondShare?.url,
-      }).toEqual({ anchorIsTab: true, sameUrl: true })
-
-      await page.bringToFront()
-      await serviceWorker.evaluate(async () => {
-        await globalThis.runMenuItemForActiveTab('playwriter-stop-sharing')
-      })
-      expect(await serviceWorker.evaluate(() => globalThis.getRemoteControlState())).toBeNull()
+      await ui.locator('#status[data-state=idle]').waitFor()
+      await ui.fill('#host', 'ws://example.com/path')
+      expect(await ui.locator('#save').isDisabled()).toBe(true)
+      expect(await ui.locator('#start').isDisabled()).toBe(true)
+      await anchor.bringToFront()
+      await open()
+      expect(context.pages().filter((page) => page.url() === ui.url())).toHaveLength(1)
+      expect(await worker.evaluate(() => globalThis.getRemoteControlState())).toBeNull()
+      await anchor.close()
+      await ui.locator('#status[data-state=ended]').waitFor()
     } finally {
-      await serviceWorker.evaluate(() => {
-        globalThis.stopRemoteControl()
-      })
-      await page.close()
+      await ui.close()
+      if (!anchor.isClosed()) await anchor.close()
     }
   }, 60_000)
 
-  // Full Remote control flow through the real playwriter.dev tunnel: the remote
-  // relay sees every attached tab, opens new tabs, and loses access on Stop sharing.
-  it('lets a Remote control relay use every tab and open new ones', async () => {
+  // 只对显式配置的隔离测试中继运行, 不再向官方服务发起共享.
+  const testHost = process.env.PLAYWRITER_TEST_RELAY_HOST
+  const keyFile = process.env.PLAYWRITER_TEST_RELAY_KEY_FILE
+  it.runIf(testHost && keyFile)('lets a Remote control relay use every tab and open new ones', async () => {
     const browserContext = getBrowserContext()
     const serviceWorker = await getExtensionServiceWorker(browserContext)
     const toggleActiveTab = async (page: Page) => {
@@ -360,17 +351,29 @@ describe('Extension Connection Tests', () => {
     await toggleActiveTab(other)
     await anchor.bringToFront()
 
-    const { url } = await serviceWorker.evaluate(() => {
-      return globalThis.startRemoteControlForActiveTab()
-    })
-    const tunnelId = new URL(url).hash.slice(1)
+    const [ui] = await Promise.all([
+      browserContext.waitForEvent('page'),
+      serviceWorker.evaluate(() => globalThis.runMenuItemForActiveTab('playwriter-open-share')),
+    ])
     let remoteBrowser: Browser | null = null
     let sessionId: string | undefined
     try {
+      await ui.locator('#status[data-state=idle]').waitFor()
+      await ui.fill('#host', testHost!)
+      if (await ui.locator('#save').isEnabled()) await ui.click('#save')
+      await ui.fill('#key', fs.readFileSync(keyFile!, 'utf8').trim())
+      // 在隔离测试页捕获复制动作, 避免把测试凭证写入系统剪贴板.
+      const copied = ui.evaluate(() => new Promise<string>((resolve) => {
+        Object.defineProperty(navigator.clipboard, 'writeText', { value: async (value: string) => resolve(value) })
+      }))
+      await ui.click('#start')
+      await ui.click('#copy')
+      const address = await copied
+      expect(address.startsWith('wss://' + testHost + '/tunnel/')).toBe(true)
       const response = await fetch(`http://127.0.0.1:${TEST_PORT}/cli/session/new`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ remoteControlUrl: tunnelId, cwd: os.tmpdir() }),
+        body: JSON.stringify({ remoteControlUrl: address, cwd: os.tmpdir() }),
       })
       const session = (await response.json()) as { id?: string; mode?: string; extensionId?: string; error?: string }
       expect(session.error, JSON.stringify(session)).toBeUndefined()
@@ -418,9 +421,8 @@ describe('Extension Connection Tests', () => {
         active: false,
       })
 
-      await serviceWorker.evaluate(() => {
-        globalThis.stopRemoteControl()
-      })
+      await serviceWorker.evaluate(() => globalThis.runMenuItemForActiveTab('playwriter-stop-sharing'))
+      expect(await serviceWorker.evaluate(() => globalThis.getRemoteControlState())).toBeNull()
       await remoteBrowser.close().catch(() => {})
       remoteBrowser = null
 
@@ -449,7 +451,7 @@ describe('Extension Connection Tests', () => {
         return page.url() === 'https://example.com/?created'
       })
       await Promise.all(
-        [anchor, other, ...createdPages].map((page) => {
+        [ui, anchor, other, ...createdPages].map((page) => {
           return page.close()
         }),
       )

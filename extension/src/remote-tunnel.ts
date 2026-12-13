@@ -1,280 +1,212 @@
-// Tunnel upstream client running inside the extension service worker.
-// Exposes the extension WS protocol at wss://playwriter.dev/tunnel/{tunnelId}/extension
-// so a remote playwriter relay, or the playwriter.dev viewer page, can dial the tab
-// without any local playwriter install. The id stays in the URL path so DNS and
-// TLS SNI never see it.
-// See playwriter/src/remote-control.ts for the shared protocol types and guards.
-
 import {
-  buildRemoteControlUrl,
-  buildRemoteUpstreamWsUrl,
   shouldDropRemoteTunnelFrame,
   type TraforoDownstreamMessage,
   type TraforoUpstreamMessage,
   type TraforoWsOpenMessage,
 } from 'playwriter/src/remote-control'
+import { isRegistrationKey, parseRelayHost } from './share-common'
 
-export type TunnelStatus = 'connecting' | 'online' | 'error'
-
-export type TunnelConnectionHandlers = {
+type TunnelConnectionHandlers = {
   onMessage(data: string): void
   onClose(): void
 }
 
-export type RemoteTunnelOptions = {
-  tunnelId: string
-  /** Host serving the /tunnel/{id} paths, e.g. playwriter.dev */
-  baseDomain: string
-  logger: { debug(...args: unknown[]): void; error(...args: unknown[]): void }
-  /**
-   * Called when a remote relay dials /extension through the tunnel.
-   * Return handlers for incoming frames, or null to reject the connection.
-   */
+type RemoteTunnelOptions = {
+  host: string
   onConnectionOpen(connection: {
     id: string
     send(data: string): void
     canSendScreencastFrame(): boolean
-    close(): void
   }): TunnelConnectionHandlers | null
-  onStatusChange(status: TunnelStatus, detail?: string): void
+  onStatusChange(status: 'waiting' | 'connected' | 'error' | 'ended', detail?: string): void
 }
 
-/**
- * Keepalive interval. Under 30s so the MV3 service worker idle timer never
- * fires: relay pings are answered at the edge and never reach us, so this ping
- * (auto-answered by the Durable Object without waking it) is the only keepalive.
- */
+// 注册响应比上游多一个服务端生成的 ID，仅在扩展内解析。
+type UpstreamMessage = TraforoUpstreamMessage | { method: 'ping' | 'pong' }
 const PING_INTERVAL_MS = 20_000
-const RECONNECT_DELAY_MS = 3_000
-// 4409 = tunnel id already has a connected upstream. After an unclean service
-// worker death the DO still sees the dead socket as connected until Cloudflare
-// reaps it (~100s without pings). Retry slowly for a few minutes before giving
-// up so restored tunnels reclaim their id instead of dying forever.
-const CONFLICT_RETRY_DELAY_MS = 15_000
-const MAX_CONFLICT_RETRIES = 12
+const REGISTER_TIMEOUT_MS = 15_000
 
+function closeDetail(code: number): string {
+  switch (code) {
+    case 4401: return '注册未授权，请检查注册密钥。'
+    case 4409: return '中继正忙，已有共享会话。'
+    case 4408: return '本次授权已到期。'
+    case 4429: return '请求过于频繁，已被中继限流。'
+    case 1000: return '连接已正常结束。'
+    default: return '安全连接失败或中断，请检查网络、域名和 TLS 证书。'
+  }
+}
+
+// 每个实例只允许一次注册和一个 Agent。任何终止路径都先撤销凭证和回调。
 export class RemoteTunnel {
-  private options: RemoteTunnelOptions
   private ws: WebSocket | null = null
   private closed = false
-  private pingInterval: ReturnType<typeof setInterval> | null = null
-  private reconnectTimer: ReturnType<typeof setTimeout> | null = null
-  private connections = new Map<string, TunnelConnectionHandlers>()
-  private conflictRetries = 0
+  private tunnelId: string | null = null
+  private timer?: ReturnType<typeof setInterval>
+  private timeout?: ReturnType<typeof setTimeout>
+  private awaitingPong = false
+  private connection?: { id: string; handlers: TunnelConnectionHandlers }
 
-  constructor(options: RemoteTunnelOptions) {
-    this.options = options
+  constructor(private readonly options: RemoteTunnelOptions) {}
+
+  get shareUrl(): string | null {
+    return this.tunnelId && this.ws?.readyState === WebSocket.OPEN
+      ? `wss://${this.options.host}/tunnel/${this.tunnelId}/extension`
+      : null
   }
 
-  /** Link the user shares. Points at the viewer page, not at the tunnel host. */
-  get url(): string {
-    return buildRemoteControlUrl({ tunnelId: this.options.tunnelId })
-  }
-
-  start(): void {
-    if (this.closed) {
+  start(key: string): void {
+    if (this.closed || this.ws) return
+    const host = parseRelayHost(this.options.host)
+    if (!host || !isRegistrationKey(key)) {
+      this.fail('中继域名或注册密钥格式错误。')
       return
     }
-    this.options.onStatusChange('connecting')
-    const wsUrl = buildRemoteUpstreamWsUrl({
-      tunnelId: this.options.tunnelId,
-      baseDomain: this.options.baseDomain,
-    })
-    this.options.logger.debug('Remote tunnel connecting')
-
-    let accepted = false
-    const socket = new WebSocket(wsUrl)
-    this.ws = socket
-
-    socket.onmessage = (event: MessageEvent) => {
-      const raw = typeof event.data === 'string' ? event.data : ''
-      let msg: TraforoUpstreamMessage
-      try {
-        msg = JSON.parse(raw) as TraforoUpstreamMessage
-      } catch {
-        return
-      }
-
-      if (msg.type === 'upstream_accepted') {
-        accepted = true
-        this.conflictRetries = 0
-        this.options.logger.debug('Remote tunnel online')
-        this.options.onStatusChange('online')
-        this.startPing()
-        return
-      }
-      this.handleMessage(msg)
+    let socket: WebSocket
+    try {
+      socket = new WebSocket(`wss://${host}/register`)
+    } catch {
+      this.fail(closeDetail(1006))
+      return
     }
-
-    socket.onclose = (event: CloseEvent) => {
-      this.stopPing()
-      this.ws = null
-      this.closeAllConnections()
-
-      if (this.closed) {
-        return
-      }
-
-      if (event.code === 4409) {
-        this.conflictRetries++
-        if (this.conflictRetries > MAX_CONFLICT_RETRIES) {
-          this.closed = true
-          this.options.logger.error('Remote tunnel id still in use after retries, giving up')
-          this.options.onStatusChange('error', 'Tunnel id already in use')
+    this.ws = socket
+    this.timeout = setTimeout(() => this.fail('连接或注册超时，请检查中继和 TLS 证书。'), REGISTER_TIMEOUT_MS)
+    socket.onopen = () => {
+      if (this.ws !== socket) return
+      socket.onopen = null
+      this.send({ type: 'register', key })
+      key = ''
+    }
+    socket.onmessage = (event) => {
+      if (this.ws !== socket) return
+      try {
+        if (typeof event.data !== 'string') throw new Error()
+        const msg: UpstreamMessage = JSON.parse(event.data)
+        if (!msg || typeof msg !== 'object') throw new Error()
+        if (!this.tunnelId) {
+          if (!('type' in msg) || msg.type !== 'upstream_accepted') throw new Error()
+          const id = Reflect.get(msg, 'tunnelId')
+          if (typeof id !== 'string' || !/^[0-9a-f]{32}$/.test(id)) throw new Error()
+          this.tunnelId = id
+          clearTimeout(this.timeout)
+          this.startPing()
+          this.options.onStatusChange('waiting')
           return
         }
-        this.options.logger.debug(
-          `Remote tunnel id in use (stale upstream?), retry ${this.conflictRetries}/${MAX_CONFLICT_RETRIES} in ${CONFLICT_RETRY_DELAY_MS}ms`,
-        )
-        this.options.onStatusChange('connecting', 'Waiting for stale tunnel to expire')
-        this.reconnectTimer = setTimeout(() => {
-          this.reconnectTimer = null
-          this.start()
-        }, CONFLICT_RETRY_DELAY_MS)
-        return
+        this.handleMessage(msg)
+      } catch {
+        this.fail('中继响应格式错误，已中止共享。')
       }
-      this.options.logger.debug(
-        `Remote tunnel disconnected (code=${event.code} accepted=${accepted}), reconnecting in ${RECONNECT_DELAY_MS}ms`,
-      )
-      this.options.onStatusChange('connecting')
-      this.reconnectTimer = setTimeout(() => {
-        this.reconnectTimer = null
-        this.start()
-      }, RECONNECT_DELAY_MS)
     }
-
-    socket.onerror = () => {
-      // onclose fires right after and handles reconnection
-      this.options.logger.debug('Remote tunnel WebSocket error')
+    // 浏览器在错误后触发 close，等关闭码到达后再显示原因，不展示服务端原文。
+    socket.onclose = (event) => {
+      if (this.ws === socket) this.finish(event.code)
     }
   }
 
   close(): void {
+    if (this.closed) return
     this.closed = true
-    this.stopPing()
-    if (this.reconnectTimer) {
-      clearTimeout(this.reconnectTimer)
-      this.reconnectTimer = null
+    clearInterval(this.timer)
+    clearTimeout(this.timeout)
+    this.tunnelId = null
+    const socket = this.ws
+    this.ws = null
+    if (socket) {
+      socket.onopen = socket.onmessage = socket.onclose = null
+      try { socket.close(1000) } catch {}
     }
-    this.closeAllConnections()
-    if (this.ws) {
-      try {
-        this.ws.close()
-      } catch {}
-      this.ws = null
-    }
+    this.connection?.handlers.onClose()
+    this.connection = undefined
   }
 
-  private closeAllConnections(): void {
-    for (const handlers of this.connections.values()) {
-      try {
-        handlers.onClose()
-      } catch {}
-    }
-    this.connections.clear()
+  private finish(code: number): void {
+    if (this.closed) return
+    this.close()
+    this.options.onStatusChange(code === 1000 ? 'ended' : 'error', closeDetail(code))
+  }
+
+  private fail(detail: string): void {
+    if (this.closed) return
+    this.close()
+    this.options.onStatusChange('error', detail)
   }
 
   private startPing(): void {
-    this.stopPing()
-    this.pingInterval = setInterval(() => {
+    this.timer = setInterval(() => {
+      if (this.awaitingPong) {
+        this.fail('中继心跳超时，共享已断开。')
+        return
+      }
+      this.awaitingPong = true
       this.send({ method: 'ping' })
     }, PING_INTERVAL_MS)
   }
 
-  private stopPing(): void {
-    if (this.pingInterval) {
-      clearInterval(this.pingInterval)
-      this.pingInterval = null
-    }
-  }
-
-  private send(msg: TraforoDownstreamMessage): void {
-    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
-      return
-    }
+  private send(msg: TraforoDownstreamMessage | { method: 'pong' } | { type: 'register'; key: string }): void {
+    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return
     try {
       this.ws.send(JSON.stringify(msg))
-    } catch {}
+    } catch {
+      this.fail('发送失败，共享已断开。')
+    }
   }
 
-  private handleMessage(msg: TraforoUpstreamMessage): void {
+  private handleMessage(msg: UpstreamMessage): void {
+    if (!('type' in msg)) {
+      if (msg.method === 'pong') this.awaitingPong = false
+      if (msg.method === 'ping') this.send({ method: 'pong' })
+      return
+    }
     switch (msg.type) {
+      case 'upstream_accepted':
+        this.fail('中继重复确认注册，已中止共享。')
+        return
       case 'http_request': {
-        // Minimal health response so curl/browsers hitting the tunnel see something sane.
         const isRoot = msg.path === '/' || msg.path.startsWith('/?')
         this.send({
-          type: 'http_response',
-          id: msg.id,
-          status: isRoot ? 200 : 404,
-          headers: { 'content-type': 'text/plain' },
-          body: isRoot ? btoa('playwriter remote control tunnel') : null,
+          type: 'http_response', id: msg.id, status: isRoot ? 200 : 404,
+          headers: { 'content-type': 'text/plain' }, body: isRoot ? btoa('playwriter remote control tunnel') : null,
         })
         return
       }
-      case 'ws_open': {
+      case 'ws_open':
         this.handleWsOpen(msg)
         return
-      }
-      case 'ws_frame': {
-        const handlers = this.connections.get(msg.connId)
-        if (!handlers) {
-          return
-        }
-        // Extension protocol is JSON text only; ignore binary frames.
-        if (msg.binary) {
-          return
-        }
-        handlers.onMessage(msg.data)
-        return
-      }
-      case 'ws_close': {
-        const handlers = this.connections.get(msg.connId)
-        this.connections.delete(msg.connId)
-        if (handlers) {
-          try {
-            handlers.onClose()
-          } catch {}
+      case 'ws_frame':
+        if (this.connection && this.connection.id === msg.connId && !msg.binary && typeof msg.data === 'string') {
+          this.connection.handlers.onMessage(msg.data)
         }
         return
-      }
+      case 'ws_close':
+        if (this.connection && this.connection.id === msg.connId) this.finish(msg.code)
+        return
     }
   }
 
   private handleWsOpen(msg: TraforoWsOpenMessage): void {
-    const path = msg.path.split('?')[0]
-    if (path !== '/extension') {
-      this.send({ type: 'ws_error', connId: msg.connId, error: `Unknown path: ${path}` })
+    const connId = msg.connId
+    if (typeof connId !== 'string' || !connId || connId === this.connection?.id) {
+      this.fail('中继连接标识无效或重复。')
       return
     }
-
-    const connId = msg.connId
+    if (msg.path.split('?')[0] !== '/extension' || this.connection) {
+      this.send({ type: 'ws_error', connId, error: 'Connection rejected' })
+      return
+    }
     const handlers = this.options.onConnectionOpen({
       id: connId,
-      send: (data) => {
-        this.send({ type: 'ws_frame', connId, data, binary: false })
-      },
-      canSendScreencastFrame: () => {
-        if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
-          return false
-        }
-        return !shouldDropRemoteTunnelFrame({
-          bufferedAmount: this.ws.bufferedAmount,
-          isScreencastFrame: true,
-        })
-      },
-      close: () => {
-        this.connections.delete(connId)
-        this.send({ type: 'ws_closed', connId, code: 1000, reason: 'closed by extension' })
-      },
+      send: (data) => this.send({ type: 'ws_frame', connId, data, binary: false }),
+      canSendScreencastFrame: () => Boolean(this.ws && !shouldDropRemoteTunnelFrame({
+        bufferedAmount: this.ws.bufferedAmount, isScreencastFrame: true,
+      })),
     })
-
     if (!handlers) {
       this.send({ type: 'ws_error', connId, error: 'Connection rejected' })
       return
     }
-
-    this.connections.set(connId, handlers)
+    this.connection = { id: connId, handlers }
     this.send({ type: 'ws_opened', connId })
-    this.options.logger.debug('Remote relay connected through tunnel:', connId)
+    if (!this.closed) this.options.onStatusChange('connected')
   }
 }

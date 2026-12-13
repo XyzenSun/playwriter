@@ -34,6 +34,8 @@ import {
 } from 'playwriter/src/protocol'
 import { handleGhostBrowserCommand, type GhostBrowserCommandParams } from 'playwriter/src/ghost-browser'
 import { RemoteTunnel } from './remote-tunnel'
+import { anchorOrigin, createShareController, isSharePage } from './share-controller'
+import { parseRelayHost, RELAY_HOST_KEY, shareLabels, type ShareStatus } from './share-common'
 import {
   canReattach,
   endTabSession,
@@ -47,10 +49,7 @@ import {
   trackFrameEvent,
 } from './session-reattach'
 import {
-  REMOTE_TUNNEL_BASE_DOMAIN,
   buildRemoteHelloMessage,
-  buildRemoteControlPrompt,
-  generateTunnelId,
   getRemoteCdpCommandRejection,
   getRemoteExtensionMethodRejection,
   namespaceRemoteTabGroupKey,
@@ -296,33 +295,14 @@ let autoAttachParams: Protocol.Target.SetAutoAttachRequest | null = null
 
 
 // ============================================================================
-// Remote control: share the browser with a remote agent through a playwriter.dev
-// tunnel. One tunnel per browser. A tunneled relay gets the same access as the
-// local relay: every attached tab, plus new tabs it opens (in the background, in
-// its session tab group). Only whole-profile cookie/cache commands are denied.
-//
-// Lifecycle:
-// - Share starts from the in-page toolbar (confirmed in its dialog): that tab is
-//   the anchor tab.
-// - Stop sharing (toolbar or menus), closing or disconnecting the anchor tab, or
-//   cancelling Chrome's debugger infobar closes the tunnel and every tunneled
-//   connection immediately.
-// - On stop, tabs attached because of the remote (created by it, or opened as
-//   target=_blank children while sharing) are detached and left open.
-//
-// Runtime objects (WebSockets) live here; only the evidence needed to rebuild the
-// tunnel after a service-worker restart is persisted in chrome.storage.session
-// as {anchorTabId, tunnelId, remoteTabIds}. The link survives SW restarts but dies
-// with the browser session (storage.session is cleared on browser exit).
-// ============================================================================
-
+// 共享只在当前后台进程内有效。发起标签和授权页分别绑定，任一关闭都结束共享。
+// 远端可以操作所有已连接的普通标签和新建标签，原有远程命令限制继续生效。
 type RemoteTunnelRuntime = {
   tunnel: RemoteTunnel
-  tunnelId: string
   anchorTabId: number
-  /** Tabs attached because of the remote. Detached (left open) on stop. */
   remoteTabIds: Set<number>
-  status: string
+  cancelPreparation(): void
+  status: ShareStatus
 }
 let remoteTunnel: RemoteTunnelRuntime | null = null
 
@@ -331,7 +311,7 @@ let remoteTunnel: RemoteTunnelRuntime | null = null
  * bound to the runtime that accepted it (so work can check it was not revoked).
  */
 type RelayMessageSink = { send(message: any): void; remoteRuntime?: RemoteTunnelRuntime }
-/** Active relay connections arriving through the tunnel, keyed by tunnelId:connId. */
+// 仅在 Agent 连接期间转发事件。
 const remoteRelayConnections = new Map<string, { send(message: any): void }>()
 
 // No relay consumes the tabs anymore: drop debuggers so a later reconnect re-attaches fresh.
@@ -691,9 +671,7 @@ globalThis.disconnectEverything = disconnectEverything
 // @ts-ignore
 globalThis.getExtensionState = () => store.getState()
 // @ts-ignore
-globalThis.startRemoteControlForActiveTab = startRemoteControlForActiveTab
-// @ts-ignore
-globalThis.stopRemoteControl = stopRemoteControl
+globalThis.stopRemoteControl = () => stopRemoteControl()
 // @ts-ignore
 globalThis.getRemoteControlState = getRemoteControlState
 // @ts-ignore
@@ -703,11 +681,9 @@ declare global {
   var toggleExtensionForActiveTab: () => Promise<{ isConnected: boolean; state: ExtensionState }>
   var getExtensionState: () => ExtensionState
   var disconnectEverything: () => Promise<void>
-  var startRemoteControlForActiveTab: () => Promise<{ url: string }>
   var stopRemoteControl: () => boolean
   var getRemoteControlState: () => {
     anchorTabId: number
-    url: string
     status: string
     remoteTabIds: number[]
   } | null
@@ -894,8 +870,9 @@ async function dispatchRelayMessage(message: any, sink: RelayMessageSink): Promi
       const groupTitle = normalizeTabGroupTitle(initialTabParams?.tabGroup) || undefined
       const groupKey = resolveTabGroupKey({ key: initialTabParams?.tabGroupKey, remote: Boolean(sink.remoteRuntime) })
       const groupColor = normalizeTabGroupColor(initialTabParams?.tabGroupColor) || undefined
-      logger.debug('Creating initial tab for Playwright client, group:', groupTitle || DEFAULT_TAB_GROUP_TITLE)
-      const tab = await createTabInPreferredWindow({ url: 'about:blank', active: false })
+      if (!sink.remoteRuntime) logger.debug('Creating initial tab for Playwright client')
+      const tab = await createTabInPreferredWindow({ url: 'about:blank', active: false }, sink.remoteRuntime)
+      if (sink.remoteRuntime && remoteTunnel !== sink.remoteRuntime) return
       if (tab.id) {
         const tabId = tab.id
         setTabConnecting(tabId, { groupTitle, groupKey, groupColor })
@@ -998,6 +975,7 @@ async function dispatchRelayMessage(message: any, sink: RelayMessageSink): Promi
     tabGroupQueue = tabGroupQueue
       .then(async () => {
         try {
+          if (sink.remoteRuntime && sink.remoteRuntime !== remoteTunnel) return
           const params = message.params as { from?: string; to?: string; key?: string; color?: string } | undefined
           const from = normalizeTabGroupTitle(params?.from)
           const to = normalizeTabGroupTitle(params?.to)
@@ -1124,7 +1102,7 @@ async function dispatchRelayMessage(message: any, sink: RelayMessageSink): Promi
   try {
     response.result = await handleCommand(message as ExtensionCommandMessage, { remoteRuntime: sink.remoteRuntime })
   } catch (error: any) {
-    logger.debug('Error handling command:', error)
+    if (!sink.remoteRuntime) logger.debug('Error handling command:', error)
     response.error = error.message
   }
   sink.send(response)
@@ -1158,8 +1136,12 @@ async function getPreferredWindowId(): Promise<number | undefined> {
   }
 }
 
-async function createTabInPreferredWindow(options: { url: string; active: boolean }): Promise<chrome.tabs.Tab> {
+async function createTabInPreferredWindow(
+  options: { url: string; active: boolean },
+  runtime?: RemoteTunnelRuntime,
+): Promise<chrome.tabs.Tab> {
   const windowId = await getPreferredWindowId()
+  if (runtime && runtime !== remoteTunnel) throw new Error(REMOTE_CONTROL_STOPPED_ERROR)
   const createProperties: chrome.tabs.CreateProperties = {
     url: options.url,
     active: options.active,
@@ -1169,6 +1151,7 @@ async function createTabInPreferredWindow(options: { url: string; active: boolea
   try {
     return await chrome.tabs.create(createProperties)
   } catch (error) {
+    if (runtime) throw new Error('Remote tab creation failed.')
     logger.debug('Could not create tab in preferred window, falling back:', (error as Error).message)
     return await chrome.tabs.create({ url: options.url, active: options.active })
   }
@@ -1458,6 +1441,7 @@ async function handleCommand(
   if (targetTabId) {
     await tabReattaches.get(targetTabId)
   }
+  if (remoteRuntime && remoteRuntime !== remoteTunnel) throw new Error(REMOTE_CONTROL_STOPPED_ERROR)
 
   const debuggee = targetTabId ? { tabId: targetTabId } : undefined
 
@@ -1517,6 +1501,7 @@ async function handleCommand(
       } catch (e) {
         logger.debug('Error disabling Runtime (ignoring):', e)
       }
+      if (remoteRuntime && remoteRuntime !== remoteTunnel) throw new Error(REMOTE_CONTROL_STOPPED_ERROR)
       const result = await sendCommandWithTimeout(runtimeSession, 'Runtime.enable', msg.params.params, 10000)
       if (!runtimeSession.sessionId) {
         recordSetupCommand({ tabId: debuggee.tabId, method: 'Runtime.enable', params: msg.params.params })
@@ -1531,11 +1516,13 @@ async function handleCommand(
       const groupTitle = normalizeTabGroupTitle(msg.params.tabGroup) || undefined
       const groupKey = resolveTabGroupKey({ key: msg.params.tabGroupKey, remote: Boolean(remoteRuntime) })
       const groupColor = normalizeTabGroupColor(msg.params.tabGroupColor) || undefined
-      logger.debug('Creating new tab with URL:', url, 'group:', groupTitle || DEFAULT_TAB_GROUP_TITLE)
-      const tab = await createTabInPreferredWindow({ url, active: false })
+      logger.debug('Creating new tab')
+      const tab = await createTabInPreferredWindow({ url, active: false }, remoteRuntime)
+      if (remoteRuntime && remoteRuntime !== remoteTunnel) throw new Error(REMOTE_CONTROL_STOPPED_ERROR)
       if (!tab.id) throw new Error('Failed to create tab')
       const tabId = tab.id
       setTabConnecting(tabId, { groupTitle, groupKey, groupColor })
+      if (remoteRuntime) remoteRuntime.remoteTabIds.add(tabId)
       logger.debug('Created tab:', tabId, 'waiting for it to load...')
       await sleep(100)
       const attach = () => {
@@ -1549,7 +1536,7 @@ async function handleCommand(
 
     case 'Target.closeTarget': {
       if (!targetTabId) {
-        logger.log(`Target not found: ${msg.params.params?.targetId}`)
+        if (!remoteRuntime) logger.log('Target not found')
         return { success: false } satisfies Protocol.Target.CloseTargetResponse
       }
       await chrome.tabs.remove(targetTabId)
@@ -1568,7 +1555,7 @@ async function handleCommand(
     )
   }
 
-  logger.debug('CDP command:', msg.params.method, 'for tab:', targetTabId)
+  if (!remoteRuntime) logger.debug('CDP command:', msg.params.method, 'for tab:', targetTabId)
 
   const debuggerSession: chrome.debugger.DebuggerSession = {
     ...debuggee,
@@ -1673,6 +1660,7 @@ function onDebuggerEvent(source: chrome.debugger.DebuggerSession, method: string
         newTabs.delete(mainTab.tabId)
         return { tabs: newTabs }
       })
+      forgetRemoteTab(mainTab.tabId)
       emitChildDetachesForTab(mainTab.tabId)
     } else {
       logger.debug('Child target detached:', params.sessionId)
@@ -1696,7 +1684,11 @@ function onDebuggerDetach(source: chrome.debugger.Debuggee, reason: `${chrome.de
     logger.debug('Ignoring debugger detach event without a tab id')
     return
   }
-  if (!store.getState().tabs.has(tabId)) {
+  const anchorDetached = remoteTunnel?.anchorTabId === tabId
+  if (reason === chrome.debugger.DetachReason.CANCELED_BY_USER || anchorDetached) {
+    stopRemoteControl('ended', '调试已取消或发起标签已断开。')
+  }
+  if (!store.getState().tabs.has(tabId) && reason !== chrome.debugger.DetachReason.CANCELED_BY_USER) {
     logger.debug('Ignoring debugger detach event for untracked tab:', tabId)
     return
   }
@@ -1718,7 +1710,6 @@ function onDebuggerDetach(source: chrome.debugger.Debuggee, reason: `${chrome.de
     // Chrome's debugger info bar cancellation detaches every debugger session
     // in this extension process. Clear every tracked tab so Playwright does not
     // keep sending commands to tabs Chrome already detached from.
-    stopRemoteControl()
     for (const [detachedTabId, tab] of store.getState().tabs.entries()) {
       detachTabFromPlaywright(detachedTabId, tab)
     }
@@ -1727,6 +1718,10 @@ function onDebuggerDetach(source: chrome.debugger.Debuggee, reason: `${chrome.de
     return
   }
 
+  if (anchorDetached) {
+    detachTab(tabId, false)
+    return
+  }
   if (connectionManager.preserveTabsOnDetach && remoteTunnel === null) {
     logger.debug('Ignoring debugger detach during relay reconnect:', tabId, reason)
     return
@@ -1943,6 +1938,7 @@ async function attachTabDebugger(
   tabId: number,
   { skipAttachedEvent = false, sessionId: reusedSessionId }: AttachTabOptions = {},
 ): Promise<AttachTabResult> {
+  if (shareController.owns(tabId)) throw new Error('禁止调试共享授权页面。')
   const debuggee = { tabId }
   let debuggerAttached = false
 
@@ -2005,6 +2001,7 @@ async function attachTabDebugger(
       )
     }
 
+    if (isSharePage(targetInfo.url) || shareController.owns(tabId)) throw new Error('禁止调试共享授权页面。')
     const previousTab = store.getState().tabs.get(tabId)
     const reusedTab = reusedSessionId && previousTab?.sessionId === reusedSessionId ? previousTab : undefined
     const attachOrder = reusedTab ? reusedTab.attachOrder : nextSessionId
@@ -2050,8 +2047,6 @@ async function attachTabDebugger(
       sessionId,
       'targetId:',
       targetInfo.targetId,
-      'url:',
-      targetInfo.url,
       'skipAttachedEvent:',
       skipAttachedEvent,
     )
@@ -2159,11 +2154,11 @@ function syncToolbarState(tabId: number): void {
     .executeScript({
       target: { tabId, allFrames: false },
       world: 'ISOLATED',
-      func: (recording: boolean, remoteActive: boolean) => {
+      func: (recording: boolean, remoteActive: boolean, label: string) => {
         window.__playwriterToolbarSetRecording?.(recording)
-        window.__playwriterToolbarSetRemote?.(remoteActive)
+        window.__playwriterToolbarSetRemote?.(remoteActive, label)
       },
-      args: [recorderActive, remoteTunnel !== null],
+      args: [recorderActive, remoteTunnel !== null, sharingLabel()],
     })
     .catch(() => {})
 }
@@ -2193,17 +2188,21 @@ function setRecorderStateInAllTabs(recording: boolean): void {
   }
 }
 
-// Every connected tab shows Remote ON while sharing, so Stop works from any tab.
-function setRemoteStateInAllTabs(active: boolean): void {
+// 只把状态文字传给工具条，域名和凭证留在扩展中。
+function sharingLabel(): string {
+  return remoteTunnel ? shareLabels[remoteTunnel.status] : '共享浏览器'
+}
+
+function setRemoteStateInAllTabs(): void {
   for (const tabId of getConnectedTabIds()) {
     chrome.scripting
       .executeScript({
         target: { tabId, allFrames: false },
         world: 'ISOLATED',
-        func: (on: boolean) => {
-          window.__playwriterToolbarSetRemote?.(on)
+        func: (on: boolean, label: string) => {
+          window.__playwriterToolbarSetRemote?.(on, label)
         },
-        args: [active],
+        args: [remoteTunnel !== null, sharingLabel()],
       })
       .catch(() => {})
   }
@@ -2377,6 +2376,7 @@ async function toggleExtensionForActiveTab(): Promise<{ isConnected: boolean; st
 }
 
 async function disconnectEverything(): Promise<void> {
+  stopRemoteControl()
   // Queue disconnect operation to serialize with other tab group operations
   tabGroupQueue = tabGroupQueue.then(async () => {
     const { tabs } = store.getState()
@@ -2392,20 +2392,16 @@ async function disconnectEverything(): Promise<void> {
 // Remote control manager
 // ============================================================================
 
-const REMOTE_TUNNEL_STORAGE_KEY = 'playwriterRemoteTunnel'
-
-type PersistedRemoteTunnel = { anchorTabId: number; tunnelId: string; remoteTabIds: number[] }
-
-function persistRemoteTunnel(): void {
-  const entry: PersistedRemoteTunnel | null = remoteTunnel
-    ? {
-        anchorTabId: remoteTunnel.anchorTabId,
-        tunnelId: remoteTunnel.tunnelId,
-        remoteTabIds: Array.from(remoteTunnel.remoteTabIds),
-      }
-    : null
-  void chrome.storage.session.set({ [REMOTE_TUNNEL_STORAGE_KEY]: entry }).catch(() => {})
-}
+// 域名也只允许可信扩展上下文读写，网页工具条无需直接访问本地存储。
+void chrome.storage.local.setAccessLevel({ accessLevel: 'TRUSTED_CONTEXTS' }).catch(() => {})
+// 只清理旧版本的会话记录，不读取也不恢复。
+void chrome.storage.session.remove('playwriterRemoteTunnel').catch(() => {})
+const shareController = createShareController({
+  active: () => remoteTunnel !== null,
+  start: startRemoteControl,
+  stop: () => stopRemoteControl(),
+  address: () => remoteTunnel?.tunnel.shareUrl ?? null,
+})
 
 const REMOTE_CONTROL_STOPPED_ERROR = 'Remote control was stopped by the user.'
 
@@ -2426,17 +2422,11 @@ async function attachForRemote<T>({
   tabId: number
   attach: () => Promise<T>
 }): Promise<T> {
-  if (remoteTunnel !== runtime) {
-    detachTab(tabId, true)
-    throw new Error(REMOTE_CONTROL_STOPPED_ERROR)
-  }
-  if (!runtime.remoteTabIds.has(tabId)) {
-    runtime.remoteTabIds.add(tabId)
-    persistRemoteTunnel()
-  }
+  if (remoteTunnel !== runtime) throw new Error(REMOTE_CONTROL_STOPPED_ERROR)
+  runtime.remoteTabIds.add(tabId)
   const result = await attach()
   if (remoteTunnel !== runtime) {
-    detachTab(tabId, true)
+    if (!remoteTunnel || !isRemoteOwnedTab({ runtime: remoteTunnel, tabId })) detachTab(tabId, true)
     throw new Error(REMOTE_CONTROL_STOPPED_ERROR)
   }
   return result
@@ -2451,14 +2441,10 @@ function forgetRemoteTab(tabId: number): void {
     stopRemoteControl()
     return
   }
-  if (remoteTunnel.remoteTabIds.delete(tabId)) {
-    persistRemoteTunnel()
-  }
+  remoteTunnel.remoteTabIds.delete(tabId)
 }
 
-// Tell a freshly connected relay about every attached tab: relays only learn
-// targets from Target.attachedToTarget events. `firstTabId` goes first so it
-// becomes context.pages()[0] and the tab the playwriter.dev viewer shows.
+// 首先通知发起标签，以便 CLI 在 context.pages()[0] 取得它。
 async function announceConnectedTabs({
   send,
   firstTabId,
@@ -2560,28 +2546,24 @@ async function sendRemoteHelloAndTargets(conn: { send(message: any): void }): Pr
   await announceConnectedTabs({ send: conn.send, firstTabId: remoteTunnel?.anchorTabId })
 }
 
-async function startRemoteControl(
-  anchorTabId: number,
-  options: { tunnelId?: string; remoteTabIds?: number[] } = {},
-): Promise<{ url: string; started: boolean; id: string }> {
-  if (remoteTunnel) {
-    setRemoteStateInAllTabs(true)
-    return { url: remoteTunnel.tunnel.url, started: false, id: remoteTunnel.tunnelId }
-  }
-
-  const tunnelId = options.tunnelId || generateTunnelId()
+function startRemoteControl(anchorTabId: number, anchor: string, host: string, key: string): void {
+  if (remoteTunnel) return
   const tunnel = new RemoteTunnel({
-    tunnelId,
-    baseDomain: REMOTE_TUNNEL_BASE_DOMAIN,
-    logger,
+    host,
     onStatusChange: (status, detail) => {
-      if (remoteTunnel?.tunnel === tunnel) {
-        remoteTunnel.status = status
+      if (remoteTunnel !== runtime) return
+      if (status === 'error' || status === 'ended') {
+        stopRemoteControl(status, detail)
+        return
       }
-      logger.debug('Remote tunnel status:', status, detail || '')
+      runtime.status = status
+      shareController.show(status, status === 'waiting' ? '注册成功，可复制连接地址。' : 'Agent 正在使用共享权限。')
+      updateSharingMenus()
+      setRemoteStateInAllTabs()
     },
     onConnectionOpen: (virtualConn) => {
-      const connKey = `${tunnelId}:${virtualConn.id}`
+      if (remoteTunnel !== runtime || runtime.status !== 'waiting') return null
+      const connKey = virtualConn.id
       const conn = {
         send: (message: any) => {
           const isScreencastFrame =
@@ -2602,7 +2584,10 @@ async function startRemoteControl(
           } catch {
             return
           }
-          void dispatchRelayMessage(parsed, { send: conn.send, remoteRuntime: runtime })
+          if (remoteTunnel !== runtime || !parsed || typeof parsed.method !== 'string') return
+          void dispatchRelayMessage(parsed, { send: conn.send, remoteRuntime: runtime }).catch(() => {
+            if (remoteTunnel === runtime) stopRemoteControl('error', '处理 Agent 请求失败。')
+          })
         },
         onClose: () => {
           remoteRelayConnections.delete(connKey)
@@ -2611,78 +2596,65 @@ async function startRemoteControl(
     },
   })
 
-  const runtime: RemoteTunnelRuntime = { tunnel, tunnelId, anchorTabId, remoteTabIds: new Set(), status: 'connecting' }
-  // Set before attaching so the maintain loop and relay-close handling keep
-  // these tabs 'connected' without a local relay: the tunnel is the consumer.
+  // 标签调试可能一直挂起。密钥只在准备期间临时保留，撤销和超时都清空它。
+  const timeout = setTimeout(() => {
+    if (remoteTunnel === runtime) stopRemoteControl('error', '发起标签准备超时，请重新确认。')
+  }, 15_000)
+  const runtime: RemoteTunnelRuntime = {
+    tunnel,
+    anchorTabId,
+    remoteTabIds: new Set(),
+    status: 'connecting',
+    cancelPreparation() {
+      clearTimeout(timeout)
+      key = ''
+    },
+  }
   remoteTunnel = runtime
-  // The tunnel is the consumer, so the anchor attaches even without a local relay.
-  if (store.getState().tabs.get(anchorTabId)?.state !== 'connected') {
-    try {
-      setTabConnecting(anchorTabId)
-      await attachTab(anchorTabId)
-    } catch (error) {
-      stopRemoteControl()
-      detachTab(anchorTabId, true)
-      throw error
-    }
-    // Stopped while attaching (anchor closed, debugger banner cancelled): undo our attach.
-    if (remoteTunnel !== runtime) {
-      detachTab(anchorTabId, true)
-      throw new Error(REMOTE_CONTROL_STOPPED_ERROR)
-    }
-  }
-  for (const tabId of options.remoteTabIds || []) {
-    if (tabId === anchorTabId) {
-      continue
-    }
-    const alreadyConnected = store.getState().tabs.get(tabId)?.state === 'connected'
-    if (!alreadyConnected) {
-      setTabConnecting(tabId)
-    }
-    try {
-      await attachForRemote({
-        runtime,
-        tabId,
-        attach: async () => {
-          if (!alreadyConnected) {
-            await attachTab(tabId)
-          }
-        },
-      })
-    } catch (error) {
-      if (remoteTunnel !== runtime) {
-        throw error
-      }
-      logger.debug('Failed to restore remote tab:', tabId, error)
-      forgetRemoteTab(tabId)
-      detachTab(tabId, true)
-    }
-  }
-
-  tunnel.start()
-  persistRemoteTunnel()
+  shareController.show('connecting', '正在检查发起标签并连接中继…', host)
   updateSharingMenus()
-  setRemoteStateInAllTabs(true)
-  logger.log('Remote control started, anchor tab', anchorTabId)
-  return { url: tunnel.url, started: true, id: tunnelId }
+  setRemoteStateInAllTabs()
+  void prepareRemoteAnchor(runtime, anchor, host).then(() => {
+    if (remoteTunnel !== runtime) return
+    tunnel.start(key)
+    runtime.cancelPreparation()
+  }).catch(() => {
+    if (remoteTunnel === runtime) stopRemoteControl('error', '无法启用发起标签，请检查页面和调试权限。')
+  })
 }
 
-// Closes the tunnel (and every tunneled relay connection) immediately. Tabs the
-// remote caused to attach are detached and left open; other tabs stay attached
-// for the local relay.
-function stopRemoteControl(): boolean {
+async function prepareRemoteAnchor(runtime: RemoteTunnelRuntime, anchor: string, host: string): Promise<void> {
+  const { anchorTabId } = runtime
+  await debuggerReady
+  const config = await chrome.storage.local.get(RELAY_HOST_KEY)
+  const tab = await chrome.tabs.get(anchorTabId)
+  if (remoteTunnel !== runtime) return
+  if (parseRelayHost(config[RELAY_HOST_KEY]) !== host || anchorOrigin(tab) !== anchor || tab.pendingUrl) {
+    stopRemoteControl('error', '中继配置或发起网站已变化，请从发起标签重新打开授权页。')
+    return
+  }
+  // 无本地服务时也直接附加。仅为本次共享启用的标签在终止时一并分离。
+  if (store.getState().tabs.get(anchorTabId)?.state !== 'connected') {
+    setTabConnecting(anchorTabId)
+    await attachForRemote({ runtime, tabId: anchorTabId, attach: () => attachTab(anchorTabId) })
+  }
+  const current = await chrome.tabs.get(anchorTabId)
+  if (remoteTunnel !== runtime) return
+  if (anchorOrigin(current) !== anchor || current.pendingUrl || store.getState().tabs.get(anchorTabId)?.state !== 'connected') {
+    stopRemoteControl('error', '发起标签已变化或断开，请重新确认。')
+  }
+}
+
+function stopRemoteControl(status: 'error' | 'ended' = 'ended', detail = '本次共享已结束。'): boolean {
   const runtime = remoteTunnel
-  if (runtime === null) {
-    return false
-  }
-  setRemoteStateInAllTabs(false)
+  if (!runtime) return false
   remoteTunnel = null
-  updateSharingMenus()
+  runtime.cancelPreparation()
   runtime.tunnel.close()
-  persistRemoteTunnel()
-  for (const tabId of runtime.remoteTabIds) {
-    detachTab(tabId, true)
-  }
+  shareController.show(status, detail)
+  updateSharingMenus()
+  setRemoteStateInAllTabs()
+  for (const tabId of runtime.remoteTabIds) detachTab(tabId, true)
   // Tabs kept 'connected' only for the tunnel go back to waiting for the local relay.
   if (connectionManager.ws?.readyState !== WebSocket.OPEN) {
     const replaced = store.getState().connectionState === 'extension-replaced'
@@ -2695,54 +2667,13 @@ function stopRemoteControl(): boolean {
   return true
 }
 
-// Rebuild the tunnel after a service-worker restart from the persisted evidence.
-// Reuses the same tunnelId so the shared id keeps working across SW restarts.
-async function restoreRemoteTunnelAfterRestart(): Promise<void> {
-  try {
-    const stored = await chrome.storage.session.get(REMOTE_TUNNEL_STORAGE_KEY)
-    const entry = stored[REMOTE_TUNNEL_STORAGE_KEY] as PersistedRemoteTunnel | null | undefined
-    if (!entry) {
-      return
-    }
-    const tabExists = (tabId: number): Promise<boolean> => {
-      return chrome.tabs.get(tabId).then(
-        () => true,
-        () => false,
-      )
-    }
-    if (!(await tabExists(entry.anchorTabId))) {
-      persistRemoteTunnel()
-      return
-    }
-    const existing = await Promise.all(
-      (entry.remoteTabIds || []).map(async (tabId) => {
-        return (await tabExists(tabId)) ? tabId : undefined
-      }),
-    )
-    await startRemoteControl(entry.anchorTabId, {
-      tunnelId: entry.tunnelId,
-      remoteTabIds: existing.filter(isTruthy),
-    })
-  } catch (error) {
-    logger.error('Failed to restore remote control:', error)
-    persistRemoteTunnel()
-  }
-}
-
-async function startRemoteControlForActiveTab(): Promise<{ url: string }> {
-  const tabs = await chrome.tabs.query({ active: true, currentWindow: true })
-  const tab = tabs[0]
-  if (!tab?.id) throw new Error('No active tab found')
-  return await startRemoteControl(tab.id)
-}
-
-function getRemoteControlState(): { anchorTabId: number; url: string; status: string; remoteTabIds: number[] } | null {
+// 自动化观察入口只暴露非敏感状态。
+function getRemoteControlState() {
   if (remoteTunnel === null) {
     return null
   }
   return {
     anchorTabId: remoteTunnel.anchorTabId,
-    url: remoteTunnel.tunnel.url,
     status: remoteTunnel.status,
     remoteTabIds: Array.from(remoteTunnel.remoteTabIds),
   }
@@ -2752,11 +2683,17 @@ async function resetDebugger(): Promise<void> {
   let targets = await chrome.debugger.getTargets()
   targets = targets.filter((x) => x.tabId && x.attached)
   logger.log(`found ${targets.length} existing debugger targets. detaching them before background script starts`)
-  // Bound and isolate each detach: Chrome 153 can leave a detach stuck in
-  // DETACH_STALLED_IN_STOPPING, and a single stalled target must not block the
-  // whole startup chain (remote-tab restore + tab-group sync). See issue #40.
+  // 单个标签分离超时不能阻塞启动时的标签组同步，参见 #40。
   await Promise.all(
     targets.map(async (target) => {
+      if (target.tabId !== undefined) {
+        // 后台重启时，旧页面内的工具条仍可能显示已失效的共享状态。
+        void chrome.scripting.executeScript({
+          target: { tabId: target.tabId },
+          world: 'ISOLATED',
+          func: () => window.__playwriterToolbarDestroy?.(),
+        }).catch(() => {})
+      }
       try {
         await withTimeout(chrome.debugger.detach({ tabId: target.tabId }), 3000, undefined)
       } catch (error) {
@@ -2774,7 +2711,7 @@ const OUR_EXTENSION_IDS = [
 
 /** Our own pages (welcome, tutorial). Attachable only by a user icon click, see userApprovedExtensionPageTabs. */
 function isOwnExtensionPage(url: string | undefined): boolean {
-  return Boolean(url?.startsWith(chrome.runtime.getURL('')))
+  return Boolean(url?.startsWith(chrome.runtime.getURL(''))) && !isSharePage(url)
 }
 
 // Tabs the user attached with an icon click while on one of our extension pages. A CDP client
@@ -3018,7 +2955,8 @@ async function openTutorialPage(): Promise<void> {
 }
 
 async function onActionClicked(tab: chrome.tabs.Tab): Promise<void> {
-  if (shouldOpenTutorialPage()) {
+  if (isSharePage(tab.url) || (tab.id !== undefined && shareController.owns(tab.id))) return
+  if (shouldOpenTutorialPage() && !remoteTunnel) {
     void openTutorialPage()
   }
 
@@ -3075,13 +3013,8 @@ async function onActionClicked(tab: chrome.tabs.Tab): Promise<void> {
 chrome.debugger.onEvent.addListener(onDebuggerEvent)
 chrome.debugger.onDetach.addListener(onDebuggerDetach)
 
-// resetDebugger detaches everything, so remote tabs must be restored after it.
-void resetDebugger().then(() => {
-  return restoreRemoteTunnelAfterRestart()
-}).finally(() => {
-  // Startup sync: clean leftover managed groups from a previous SW/browser
-  // session (Chrome session restore can bring groups back while nothing is
-  // connected). Runs after remote tabs restore so restored tabs stay grouped.
+// 启动时只清理旧调试连接和标签分组，不恢复任何授权。
+const debuggerReady = resetDebugger().finally(() => {
   tabGroupQueue = tabGroupQueue.then(syncTabGroup).catch((e) => {
     logger.debug('startup syncTabGroup error:', e)
   })
@@ -3089,17 +3022,7 @@ void resetDebugger().then(() => {
 void connectionManager.maintainLoop()
 
 // ============================================================================
-// Menus. Record skill and Share browser start only from the in-page toolbar
-// (toolbar/toolbar.ts); the menus add element actions and sharing shortcuts:
-//
-//   page right-click (Playwriter submenu)
-//   ├─ Copy Playwriter Locator for this element
-//   ├─ Copy React Component Source Path (file:line)   (only on connected tabs)
-//   ├─ ───────────                 ┐
-//   │                              │   icon right-click (contexts: ['action'])
-//   ├─ Copy remote agent prompt …  │ only while sharing ──> same items
-//   ├─ Copy remote id …            │
-//   └─ Stop sharing …              ┘
+// 页面右键和图标右键均可打开授权页，无需本地中继。
 //
 // Sounds play in the offscreen document (service workers have no Web Audio):
 // `success` after every clipboard copy.
@@ -3114,8 +3037,7 @@ const MENU = {
   pinElement: 'playwriter-pin-element',
   copyReactSource: 'playwriter-copy-react-source',
   separator: 'playwriter-separator',
-  copyRemotePrompt: 'playwriter-copy-remote-prompt',
-  copyRemoteId: 'playwriter-copy-remote-id',
+  openShare: 'playwriter-open-share',
   stopSharing: 'playwriter-stop-sharing',
 } as const
 
@@ -3152,23 +3074,15 @@ const menusReady: Promise<void> = chrome.contextMenus.removeAll().then(() => {
     id: MENU.separator,
     type: 'separator',
     contexts: PAGE_MENU_CONTEXTS,
-    visible: false,
   })
   chrome.contextMenus.create({
-    id: MENU.copyRemotePrompt,
-    title: 'Copy remote agent prompt (paste it in your agent)',
+    id: MENU.openShare,
+    title: '共享浏览器 · 打开授权页面',
     contexts: SHARED_MENU_CONTEXTS,
-    visible: false,
-  })
-  chrome.contextMenus.create({
-    id: MENU.copyRemoteId,
-    title: 'Copy remote id (secret, gives full browser access)',
-    contexts: SHARED_MENU_CONTEXTS,
-    visible: false,
   })
   chrome.contextMenus.create({
     id: MENU.stopSharing,
-    title: 'Stop sharing and revoke remote agent access',
+    title: '停止共享并撤销远程访问',
     contexts: SHARED_MENU_CONTEXTS,
     visible: false,
   })
@@ -3197,9 +3111,7 @@ function updateContextMenuVisibility(): void {
 function updateSharingMenus(): void {
   const sharing = remoteTunnel !== null
   updateMenus([
-    [MENU.separator, { visible: sharing }],
-    [MENU.copyRemotePrompt, { visible: sharing }],
-    [MENU.copyRemoteId, { visible: sharing }],
+    [MENU.openShare, { title: `${sharingLabel()} · 打开授权页面` }],
     [MENU.stopSharing, { visible: sharing }],
   ])
 }
@@ -3402,22 +3314,6 @@ async function stopSkillRecording(tabId: number): Promise<void> {
   }
 }
 
-async function copyRemoteText(options: { tabId: number; kind: 'prompt' | 'id' }): Promise<void> {
-  const runtime = remoteTunnel
-  if (!runtime) {
-    await toastTab(options.tabId, 'Remote control is not active')
-    return
-  }
-  const text = options.kind === 'prompt' ? buildRemoteControlPrompt({ id: runtime.tunnelId }) : runtime.tunnelId
-  try {
-    await copyTextInOffscreenDocument(text)
-    await toastTab(options.tabId, options.kind === 'prompt' ? 'Copied prompt' : 'Copied id')
-  } catch (error) {
-    logger.error('Remote control copy failed:', error)
-    await toastTab(options.tabId, `Copy failed: ${(error as Error).message}`)
-  }
-}
-
 function buildPinnedElementInspectionCode(options: { pinName: string; url: string }): string {
   const URL_LIT = JSON.stringify(options.url).replace(/'/g, '\\u0027')
   return `inspectPinnedElement(${URL_LIT},"globalThis.${options.pinName}")`
@@ -3436,7 +3332,6 @@ function serializeTabs(tabs: Map<number, TabInfo>): string {
 }
 
 store.subscribe((state, prevState) => {
-  logger.log(state)
   updateIconsForStoreChange({ state, prevState })
   updateContextMenuVisibility()
   tabSessionIds()
@@ -3513,6 +3408,7 @@ chrome.action.onClicked.addListener(onActionClicked)
 chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
   // A new document clears the tab's icon values and can make it restricted. Title changes skip this
   if (changeInfo.status !== undefined || changeInfo.url !== undefined) updateTabIcon({ tabId, tabUrl: tab.url })
+  if (shareController.owns(tabId) || isSharePage(tab.url) || isSharePage(tab.pendingUrl)) return
   // Chrome 155 can create child tabs inside the group without a later groupId change.
   // Recorded events: https://github.com/remorses/playwriter/issues/133#issuecomment-6278536708
   const isUntrackedGroupedTabLoading =
@@ -3794,13 +3690,11 @@ async function runMenuAction(info: chrome.contextMenus.OnClickData, tab: chrome.
         return await copyElementLocator({ info, tab })
       case MENU.copyReactSource:
         return await copyReactSource({ info, tab })
-      case MENU.copyRemotePrompt:
-        return await copyRemoteText({ tabId, kind: 'prompt' })
-      case MENU.copyRemoteId:
-        return await copyRemoteText({ tabId, kind: 'id' })
+      case MENU.openShare:
+        return await shareController.open(tabId)
       case MENU.stopSharing:
         stopRemoteControl()
-        return await toastTab(tabId, 'Sharing stopped')
+        return await toastTab(tabId, '共享已结束')
     }
   } catch (error) {
     logger.error('Menu action failed:', info.menuItemId, error)
@@ -4006,31 +3900,12 @@ function playSound(sound: SoundName): void {
 
 // Handle messages from the in-page toolbar
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
-  // Sent by the toolbar after its in-page confirm dialog.
-  if (message.action === 'remoteControlStart') {
+  // 内容脚本只能打开授权页或停止，不能发起注册、指定中继或获取凭证。
+  if (message.action === 'remoteControlOpen') {
     const tabId = getToolbarSenderTabId(sender)
-    if (!tabId) {
-      return false
+    if (tabId) {
+      void shareController.open(tabId).catch(() => toastTab(tabId, '无法打开共享授权页'))
     }
-    void (async () => {
-      const { started, id } = await startRemoteControl(tabId)
-      try {
-        await copyTextInOffscreenDocument(buildRemoteControlPrompt({ id }))
-      } catch (error) {
-        if (started) {
-          stopRemoteControl()
-        }
-        throw error
-      }
-    })().then(
-      () => {
-        void toastTab(tabId, 'Copied prompt')
-      },
-      (error: Error) => {
-        logger.error('Remote control start failed:', error)
-        void toastTab(tabId, `Remote control failed: ${error.message}`)
-      },
-    )
     return false
   }
 
@@ -4040,17 +3915,8 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       return false
     }
     stopRemoteControl()
-    void toastTab(tabId, 'Sharing stopped')
+    void toastTab(tabId, '共享已结束')
     playToolbarSound(tabId, 'click')
-    return false
-  }
-
-  if (message.action === 'remoteControlCopyPrompt' || message.action === 'remoteControlCopyId') {
-    const tabId = getToolbarSenderTabId(sender)
-    if (!tabId) {
-      return false
-    }
-    void copyRemoteText({ tabId, kind: message.action === 'remoteControlCopyPrompt' ? 'prompt' : 'id' })
     return false
   }
 
@@ -4110,9 +3976,9 @@ chrome.webNavigation.onCommitted.addListener((details) => {
   if (details.frameId !== 0 || !details.url.startsWith('chrome-extension://')) {
     return
   }
-  if (!store.getState().tabs.has(details.tabId) || userApprovedExtensionPageTabs.has(details.tabId)) {
-    return
-  }
+  if (!store.getState().tabs.has(details.tabId)) return
+  if (userApprovedExtensionPageTabs.has(details.tabId) && !isSharePage(details.url)) return
+  forgetRemoteTab(details.tabId)
   logger.warn('Detaching tab that navigated to an extension page:', details.tabId)
   detachTab(details.tabId, true)
 })

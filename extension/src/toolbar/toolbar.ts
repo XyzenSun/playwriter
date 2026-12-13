@@ -14,9 +14,7 @@ declare global {
     __playwriterToolbarSetRecording?: (recording: boolean) => void
     __playwriterToolbarStopRecording?: (() => void) | null
     __playwriterToolbarStartRecording?: (() => void) | null
-    __playwriterToolbarSetRemote?: (active: boolean) => void
-    __playwriterToolbarStartRemote?: (() => void) | null
-    __playwriterToolbarStopRemote?: (() => void) | null
+    __playwriterToolbarSetRemote?: (active: boolean, label: string) => void
     __playwriterToolbarShowToast?: (msg: string) => void
     __playwriterToolbarPlaySound?: (name: string) => void
   }
@@ -287,40 +285,6 @@ export function initPlaywriterToolbar(): void {
     }
     .remote-panel button.danger svg {
       color: #f87171;
-    }
-    .remote-panel p {
-      color: rgba(212,212,216,1);
-      font-size: 11px;
-      line-height: 1.4;
-      padding: 6px 8px 2px;
-      max-width: 240px;
-    }
-    .remote-panel a {
-      color: #7dd3fc;
-      font-size: inherit;
-      padding: 0;
-      text-decoration: none;
-    }
-    .remote-panel a:hover {
-      text-decoration: underline;
-    }
-    .remote-panel-actions {
-      display: flex;
-      gap: 4px;
-      padding: 4px;
-    }
-    .remote-panel-actions button {
-      flex: 1;
-      width: auto;
-      justify-content: center;
-      text-align: center;
-    }
-    .remote-panel-actions button.primary {
-      background: rgba(125,211,252,0.16);
-      color: #7dd3fc;
-    }
-    .remote-panel-actions button.primary:hover {
-      background: rgba(125,211,252,0.24);
     }
     .record-btn .spinner {
       display: block;
@@ -778,13 +742,6 @@ export function initPlaywriterToolbar(): void {
 
   const CHEVRON_SVG = `<svg class="chevron" xmlns="http://www.w3.org/2000/svg" width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>`
 
-  // TODO: re-enable Copy remote URL when viewer playback is fast enough.
-  // const LINK_SVG = `<svg xmlns="http://www.w3.org/2000/svg" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></svg>`
-
-  const CLIPBOARD_SVG = `<svg xmlns="http://www.w3.org/2000/svg" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect width="8" height="4" x="8" y="2" rx="1" ry="1"/><path d="M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2"/></svg>`
-
-  const HASH_SVG = `<svg xmlns="http://www.w3.org/2000/svg" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="4" x2="20" y1="9" y2="9"/><line x1="4" x2="20" y1="15" y2="15"/><line x1="10" x2="8" y1="3" y2="21"/><line x1="16" x2="14" y1="3" y2="21"/></svg>`
-
   const CLOUD_OFF_SVG = `<svg xmlns="http://www.w3.org/2000/svg" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m2 2 20 20"/><path d="M5.782 5.782A7 7 0 0 0 9 19h8.5a4.5 4.5 0 0 0 1.307-.193"/><path d="M21.532 16.5A4.5 4.5 0 0 0 17.5 10h-1.79A7.01 7.01 0 0 0 10 5.07"/></svg>`
 
   const SPINNER_SVG = `<svg class="spinner" xmlns="http://www.w3.org/2000/svg" width="12" height="12" viewBox="0 0 24 24" fill="none" aria-hidden="true"><circle cx="12" cy="12" r="8" stroke="currentColor" stroke-width="2.5" stroke-opacity="0.25"/><path d="M20 12a8 8 0 0 0-8-8" stroke="currentColor" stroke-width="2.5" stroke-linecap="round"/></svg>`
@@ -992,65 +949,24 @@ export function initPlaywriterToolbar(): void {
   const sep2 = document.createElement('div')
   sep2.className = 'separator'
 
-  // Remote control: share the browser via a secret tunnel id. While sharing, the
-  // button is a dropdown (copy prompt, copy id, or stop sharing). See remote-tunnel.ts.
+  // 工具条只展示状态，确认和复制均在独立扩展页面完成。
   let remoteActive = false
-  const REMOTE_SECURITY_URL = 'https://playwriter.dev/docs/remote-control'
+  let remoteLabel = '共享浏览器'
   const remoteBtn = document.createElement('button')
   remoteBtn.className = 'record-btn remote-btn'
 
   const remoteMenu = document.createElement('div')
   remoteMenu.className = 'remote-panel'
   remoteMenu.setAttribute('role', 'menu')
-  // TODO: re-enable Copy remote URL when viewer playback is fast enough.
-  // Keep remoteControlCopyUrl in background.ts; hide the button so the live-view
-  // link is not discoverable.
-  // const copyUrlItem = document.createElement('button')
-  // copyUrlItem.setAttribute('role', 'menuitem')
-  // copyUrlItem.innerHTML = LINK_SVG + ' <span>Copy remote URL</span>'
-  const copyPromptItem = document.createElement('button')
-  copyPromptItem.setAttribute('role', 'menuitem')
-  copyPromptItem.innerHTML = CLIPBOARD_SVG + ' <span>Copy agent prompt</span>'
-  const copyIdItem = document.createElement('button')
-  copyIdItem.setAttribute('role', 'menuitem')
-  copyIdItem.innerHTML = HASH_SVG + ' <span>Copy id</span>'
+  const settingsItem = document.createElement('button')
+  settingsItem.setAttribute('role', 'menuitem')
+  settingsItem.innerHTML = CLOUD_SVG + ' <span>打开授权页面</span>'
   const stopShareItem = document.createElement('button')
   stopShareItem.setAttribute('role', 'menuitem')
   stopShareItem.className = 'danger'
-  stopShareItem.innerHTML = CLOUD_OFF_SVG + ' <span>Stop sharing</span>'
-  // remoteMenu.appendChild(copyUrlItem)
-  remoteMenu.appendChild(copyPromptItem)
-  remoteMenu.appendChild(copyIdItem)
-  remoteMenu.appendChild(stopShareItem)
-
-  const remoteDialog = document.createElement('div')
-  remoteDialog.className = 'remote-panel'
-  remoteDialog.setAttribute('role', 'dialog')
-  remoteDialog.setAttribute('aria-label', 'Share browser')
-  const dialogText = document.createElement('p')
-  const dialogMore = document.createElement('a')
-  dialogMore.href = REMOTE_SECURITY_URL
-  dialogMore.target = '_blank'
-  dialogMore.rel = 'noopener noreferrer'
-  dialogMore.textContent = 'Read more'
-  dialogText.append(
-    'Share your browser? Anyone with the copied id can control all Playwriter tabs and open new ones. ',
-    dialogMore,
-  )
-  const dialogActions = document.createElement('div')
-  dialogActions.className = 'remote-panel-actions'
-  const dialogCancel = document.createElement('button')
-  dialogCancel.textContent = 'Cancel'
-  const dialogShare = document.createElement('button')
-  dialogShare.className = 'primary'
-  dialogShare.textContent = 'Share'
-  dialogActions.appendChild(dialogCancel)
-  dialogActions.appendChild(dialogShare)
-  remoteDialog.appendChild(dialogText)
-  remoteDialog.appendChild(dialogActions)
-
+  stopShareItem.innerHTML = CLOUD_OFF_SVG + ' <span>停止共享</span>'
+  remoteMenu.append(settingsItem, stopShareItem)
   stack.appendChild(remoteMenu)
-  stack.appendChild(remoteDialog)
 
   function setTooltipsEnabled(enabled: boolean): void {
     stack.classList.toggle('tooltips-disabled', !enabled)
@@ -1058,14 +974,13 @@ export function initPlaywriterToolbar(): void {
 
   function hideRemotePanels(): void {
     remoteMenu.classList.remove('open')
-    remoteDialog.classList.remove('open')
     remoteBtn.classList.remove('menu-open')
     setTooltipsEnabled(true)
     if (remoteActive) {
       remoteBtn.setAttribute('aria-expanded', 'false')
-      remoteBtn.setAttribute('data-tooltip', 'Remote options')
+      remoteBtn.setAttribute('data-tooltip', '共享选项')
     } else {
-      remoteBtn.setAttribute('data-tooltip', 'Share browser')
+      remoteBtn.setAttribute('data-tooltip', '打开授权页面')
     }
   }
 
@@ -1090,23 +1005,25 @@ export function initPlaywriterToolbar(): void {
   function updateRemoteBtn(): void {
     remoteBtn.classList.toggle('remote-active', remoteActive)
     if (remoteActive) {
-      remoteBtn.innerHTML = CLOUD_SVG + '<span class="label">Remote ON</span>' + CHEVRON_SVG
-      remoteBtn.setAttribute('data-tooltip', 'Remote options')
-      remoteBtn.setAttribute('aria-label', 'Remote control options')
+      remoteBtn.innerHTML = CLOUD_SVG + '<span class="label"></span>' + CHEVRON_SVG
+      remoteBtn.querySelector('.label')!.textContent = remoteLabel
+      remoteBtn.setAttribute('data-tooltip', '共享选项')
+      remoteBtn.setAttribute('aria-label', remoteLabel + ' · 共享选项')
       remoteBtn.setAttribute('aria-haspopup', 'menu')
       remoteBtn.setAttribute('aria-expanded', 'false')
       return
     }
-    remoteBtn.innerHTML = CLOUD_SVG + '<span class="label">Remote control</span>'
-    remoteBtn.setAttribute('data-tooltip', 'Share browser')
-    remoteBtn.setAttribute('aria-label', 'Start remote control')
+    remoteBtn.innerHTML = CLOUD_SVG + '<span class="label">共享浏览器</span>'
+    remoteBtn.setAttribute('data-tooltip', '打开授权页面')
+    remoteBtn.setAttribute('aria-label', '共享浏览器 · 打开授权页面')
     remoteBtn.removeAttribute('aria-haspopup')
     remoteBtn.removeAttribute('aria-expanded')
   }
   updateRemoteBtn()
 
-  function setRemote(active: boolean): void {
+  function setRemote(active: boolean, label: string): void {
     remoteActive = active
+    remoteLabel = label
     hideRemotePanels()
     updateRemoteBtn()
   }
@@ -1118,10 +1035,6 @@ export function initPlaywriterToolbar(): void {
     }
     playSound('click')
     if (remoteActive) {
-      if (!window.__playwriterToolbarStopRemote) {
-        showToast('Extension not connected')
-        return
-      }
       if (remoteMenu.classList.contains('open')) {
         hideRemotePanels()
         return
@@ -1129,46 +1042,14 @@ export function initPlaywriterToolbar(): void {
       showRemotePanel(remoteMenu)
       return
     }
-    if (!window.__playwriterToolbarStartRemote) {
-      showToast('Extension not connected')
-      return
-    }
-    if (remoteDialog.classList.contains('open')) {
-      hideRemotePanels()
-      return
-    }
-    showRemotePanel(remoteDialog)
+    void chrome.runtime.sendMessage({ action: 'remoteControlOpen' })
   })
 
-  // TODO: re-enable Copy remote URL when viewer playback is fast enough.
-  // copyUrlItem.addEventListener('click', (e: MouseEvent) => {
-  //   e.stopPropagation()
-  //   if (!isTrustedToolbarClick(e)) {
-  //     return
-  //   }
-  //   playSound('click')
-  //   hideRemotePanels()
-  //   void chrome.runtime.sendMessage({ action: 'remoteControlCopyUrl' })
-  // })
-
-  copyPromptItem.addEventListener('click', (e: MouseEvent) => {
+  settingsItem.addEventListener('click', (e: MouseEvent) => {
     e.stopPropagation()
-    if (!isTrustedToolbarClick(e)) {
-      return
-    }
-    playSound('click')
+    if (!isTrustedToolbarClick(e)) return
     hideRemotePanels()
-    void chrome.runtime.sendMessage({ action: 'remoteControlCopyPrompt' })
-  })
-
-  copyIdItem.addEventListener('click', (e: MouseEvent) => {
-    e.stopPropagation()
-    if (!isTrustedToolbarClick(e)) {
-      return
-    }
-    playSound('click')
-    hideRemotePanels()
-    void chrome.runtime.sendMessage({ action: 'remoteControlCopyId' })
+    void chrome.runtime.sendMessage({ action: 'remoteControlOpen' })
   })
 
   stopShareItem.addEventListener('click', (e: MouseEvent) => {
@@ -1177,29 +1058,7 @@ export function initPlaywriterToolbar(): void {
       return
     }
     hideRemotePanels()
-    if (!window.__playwriterToolbarStopRemote) {
-      showToast('Extension not connected')
-      return
-    }
-    window.__playwriterToolbarStopRemote()
-  })
-
-  dialogCancel.addEventListener('click', (e: MouseEvent) => {
-    e.stopPropagation()
-    hideRemotePanels()
-  })
-
-  dialogShare.addEventListener('click', (e: MouseEvent) => {
-    e.stopPropagation()
-    if (!isTrustedToolbarClick(e)) {
-      return
-    }
-    hideRemotePanels()
-    if (!window.__playwriterToolbarStartRemote) {
-      showToast('Extension not connected')
-      return
-    }
-    window.__playwriterToolbarStartRemote()
+    void chrome.runtime.sendMessage({ action: 'remoteControlStop' })
   })
 
   toolbarEl.addEventListener('click', (e: MouseEvent) => {
@@ -1302,14 +1161,6 @@ export function initPlaywriterToolbar(): void {
     void chrome.runtime.sendMessage({ action: 'actionRecorderStop' })
   }
 
-  window.__playwriterToolbarStartRemote = () => {
-    void chrome.runtime.sendMessage({ action: 'remoteControlStart' })
-  }
-
-  window.__playwriterToolbarStopRemote = () => {
-    void chrome.runtime.sendMessage({ action: 'remoteControlStop' })
-  }
-
   // ── Cleanup hook called by background.ts on tab disconnect ─────────────────
 
   window.__playwriterToolbarDestroy = function (): void {
@@ -1326,8 +1177,6 @@ export function initPlaywriterToolbar(): void {
     delete window.__playwriterToolbarStopRecording
     delete window.__playwriterToolbarStartRecording
     delete window.__playwriterToolbarSetRemote
-    delete window.__playwriterToolbarStartRemote
-    delete window.__playwriterToolbarStopRemote
     delete window.__playwriterToolbarShowToast
     delete window.__playwriterToolbarPlaySound
   }

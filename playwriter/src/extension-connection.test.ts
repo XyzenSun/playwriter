@@ -364,7 +364,7 @@ describe('Extension Connection Tests', () => {
       await ui.fill('#key', fs.readFileSync(keyFile!, 'utf8').trim())
       // 在隔离测试页捕获复制动作, 避免把测试凭证写入系统剪贴板.
       const copied = ui.evaluate(() => new Promise<string>((resolve) => {
-        Object.defineProperty(navigator.clipboard, 'writeText', { value: async (value: string) => resolve(value) })
+        Object.defineProperty(Reflect.get(navigator, 'clipboard'), 'writeText', { value: async (value: string) => resolve(value) })
       }))
       await ui.click('#start')
       await ui.click('#copy')

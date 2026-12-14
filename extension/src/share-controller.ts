@@ -1,6 +1,13 @@
 import {
-  isRegistrationKey, parseRelayHost, RELAY_HOST_KEY, SHARE_PATH, SHARE_PORT,
-  type ShareReply, type ShareRequest, type ShareStatus,
+  isRegistrationKey,
+  parseRelayHost,
+  RELAY_HOST_KEY,
+  RELAY_KEY_STORAGE,
+  SHARE_PATH,
+  SHARE_PORT,
+  type ShareReply,
+  type ShareRequest,
+  type ShareStatus,
 } from './share-common'
 
 const pageUrl = chrome.runtime.getURL(SHARE_PATH)
@@ -48,8 +55,8 @@ export function createShareController(actions: Actions) {
     }
   }
 
-  function show(status: ShareStatus, detail: string, host?: string): void {
-    if (page) reply({ type: 'state', status, detail, anchor: page.anchor, host })
+  function show(status: ShareStatus, detail: string, host?: string, key?: string): void {
+    if (page) reply({ type: 'state', status, detail, anchor: page.anchor, host, key })
   }
 
   async function openPage(anchorTabId: number): Promise<void> {
@@ -76,7 +83,9 @@ export function createShareController(actions: Actions) {
 
   function open(anchorTabId: number): Promise<void> {
     if (!opening) {
-      opening = openPage(anchorTabId).finally(() => { opening = undefined })
+      opening = openPage(anchorTabId).finally(() => {
+        opening = undefined
+      })
     }
     return opening
   }
@@ -106,9 +115,10 @@ export function createShareController(actions: Actions) {
       return
     }
     current.port = port
-    const config = await chrome.storage.local.get(RELAY_HOST_KEY)
+    const config = await chrome.storage.local.get([RELAY_HOST_KEY, RELAY_KEY_STORAGE])
     if (page !== current) return
-    show('idle', '确认后才会连接自建中继。', parseRelayHost(config[RELAY_HOST_KEY]) ?? '')
+    const savedKey = isRegistrationKey(config[RELAY_KEY_STORAGE]) ? config[RELAY_KEY_STORAGE] : undefined
+    show('idle', '确认后才会连接自建中继。', parseRelayHost(config[RELAY_HOST_KEY]) ?? '', savedKey)
     port.onMessage.addListener((request: ShareRequest) => {
       if (!request || page !== current || current.port !== port) return
       switch (request.action) {

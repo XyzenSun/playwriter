@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Playwriter 自建版",
-  "version": "0.0.182",
+  "version": "0.0.183",
   "description": "通过自建 WSS 中继共享浏览器。右键点击扩展图标，选择「共享浏览器」配置中继并确认授权。",
   "permissions": [
     "debugger",

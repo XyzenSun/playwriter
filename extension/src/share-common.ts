@@ -23,6 +23,7 @@ export function isRegistrationKey(value: unknown): value is string {
 export const SHARE_PORT = 'playwriter-share'
 export const SHARE_PATH = 'src/share.html'
 export const RELAY_HOST_KEY = 'playwriterRelayHost'
+export const RELAY_KEY_STORAGE = 'playwriterRelayKey'
 
 export const shareLabels = {
   idle: '未共享',
@@ -41,5 +42,5 @@ export type ShareRequest =
   | { action: 'stop' }
 
 export type ShareReply =
-  | { type: 'state'; status: ShareStatus; detail: string; anchor: string; host?: string }
+  | { type: 'state'; status: ShareStatus; detail: string; anchor: string; host?: string; key?: string }
   | { type: 'copy'; url: string }

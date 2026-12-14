@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
-  "name": "Playwriter",
-  "version": "0.0.181",
-  "description": "Automate your Browser using Cursor, Claude, VS Code. More capable and context efficient than Playwright MCP.",
+  "name": "Playwriter 自建版",
+  "version": "0.0.182",
+  "description": "通过自建 WSS 中继共享浏览器。右键点击扩展图标，选择「共享浏览器」配置中继并确认授权。",
   "permissions": [
     "debugger",
     "scripting",
@@ -28,7 +28,7 @@
     }
   ],
   "action": {
-    "default_title": "Click to attach debugger",
+    "default_title": "Playwriter 自建版 · 右键配置中继和共享浏览器，左键连接调试器",
     "default_icon": {
       "16": "icons/icon-gray-16.png",
       "32": "icons/icon-gray-32.png",

@@ -12,6 +12,8 @@ jobs:
   build:
     runs-on: ubuntu-24.04
     timeout-minutes: 35
+    outputs:
+      artifact: ${{ steps.package.outputs.name }}
     env:
       npm_config_frozen_lockfile: 'false'
       npm_config_verify_deps_before_run: 'false'
@@ -20,6 +22,12 @@ jobs:
       - uses: actions/checkout@v4
         with:
           submodules: recursive
+          persist-credentials: false
+      - name: Match release tag to manifest
+        if: github.event_name == 'push'
+        run: |
+          version=$(node -p "require('./extension/manifest.json').version")
+          test "$GITHUB_REF_NAME" = "extension@$version"
       - uses: actions/setup-node@v4
         with:
           node-version: '24'
@@ -36,20 +44,17 @@ jobs:
           git config --global user.email 41898282+github-actions[bot]@users.noreply.github.com
       - name: Bootstrap workspace and pinned submodules
         run: pnpm --config.verify-deps-before-run=false bootstrap
-      - name: Build shared bundles and typecheck
-        run: pnpm --filter playwriter build
-      - name: Build unpacked extension
-        working-directory: extension
-        env:
-          PRODUCTION: 'true'
-          PLAYWRITER_EXTENSION_DIST: dist-release
-        run: pnpm build
+      - name: Build shared bundles and production extension
+        run: pnpm release:build
       - name: Package extension and checksum
         id: package
         shell: bash
         run: |
           set -eu
           version=$(node -p "require('./extension/manifest.json').version")
+          test -s extension/dist-release/src/share.html
+          test -s extension/dist-release/background.js
+          test "$version" = "$(node -p "require('./extension/dist-release/manifest.json').version")"
           mkdir -p artifacts
           cp LICENSE extension/dist-release/LICENSE
           (cd extension/dist-release && zip -qr "../../artifacts/playwriter-self-hosted-$version.zip" .)
@@ -62,3 +67,37 @@ jobs:
           path: artifacts/
           if-no-files-found: error
           retention-days: 30
+
+  release:
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/extension@')
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: ${{ needs.build.outputs.artifact }}
+          path: artifacts
+      - name: Verify release files
+        working-directory: artifacts
+        run: |
+          sha256sum --check SHA256SUMS
+          unzip -tq "playwriter-self-hosted-${GITHUB_REF_NAME#extension@}.zip"
+      - name: Publish extension ZIP and SHA-256
+        working-directory: artifacts
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version=${GITHUB_REF_NAME#extension@}
+          gh release create "$GITHUB_REF_NAME" "playwriter-self-hosted-$version.zip" SHA256SUMS \
+            --repo "$GITHUB_REPOSITORY" --verify-tag --latest=false \
+            --title "Playwriter 自建版 $version" --notes-file - <<'NOTES'
+          > [!NOTE]
+          > This version may not be on the Chrome Web Store yet. Store updates wait for Chrome review, which can take days.
+
+          1. **Playwriter 自建版**：配合 [自建中继](https://github.com/XyzenSun/playwriter-relay) 和官方 Playwriter CLI 使用。商店原版扩展不支持此注册协议。
+          2. **安装**：下载下方的 playwriter-self-hosted ZIP，按 SHA256SUMS 校验后解压。打开 chrome://extensions，开启开发者模式，选择「加载已解压的扩展程序」，选中含 manifest.json 的目录。
+          3. **共享**：在普通网页右键点击扩展图标，选择「共享浏览器 · 打开授权页面」。核对域名和权限后再开启共享。持有分享地址的人可操作所有已共享标签，请只交给可信设备。
+          NOTES
